@@ -6,15 +6,21 @@
 #include "freertos/task.h"
 #include "driver/usb_serial_jtag.h"
 
-#define USB_RX_SIZE 4096
+#define USB_RX_SIZE 6144
+#define USB_TX_BUF  8192
 
 static void usb_write_cb(void *ctx, const char *data, size_t len) {
     (void)ctx;
     size_t sent = 0;
-    while (sent < len) {
+    uint8_t retries = 0;
+    while (sent < len && retries < 15) {
         int w = usb_serial_jtag_write_bytes(data + sent, len - sent, pdMS_TO_TICKS(100));
-        if (w <= 0) break;
-        sent += (size_t)w;
+        if (w > 0) {
+            sent += (size_t)w;
+            retries = 0;
+        } else {
+            retries++;
+        }
     }
 }
 
@@ -28,19 +34,21 @@ static size_t get_content_length(const char *hdr) {
 static void usb_task(void *arg) {
     (void)arg;
     usb_serial_jtag_driver_config_t cfg = {
-        .rx_buffer_size = 2048,
-        .tx_buffer_size = 2048
+        .rx_buffer_size = 4096,
+        .tx_buffer_size = USB_TX_BUF
     };
     usb_serial_jtag_driver_install(&cfg);
 
     static char rx_buf[USB_RX_SIZE];
     size_t pos = 0;
+    TickType_t last_rx = 0;
 
     while (1) {
         int r = usb_serial_jtag_read_bytes(rx_buf + pos, sizeof(rx_buf) - 1 - pos, pdMS_TO_TICKS(50));
         if (r > 0) {
             pos += (size_t)r;
             *(rx_buf + pos) = '\0';
+            last_rx = xTaskGetTickCount();
 
             char *hdr_end = strstr(rx_buf, "\r\n\r\n");
             if (hdr_end) {
@@ -53,6 +61,8 @@ static void usb_task(void *arg) {
             } else if (pos >= sizeof(rx_buf) - 1) {
                 pos = 0;
             }
+        } else if (pos > 0 && (xTaskGetTickCount() - last_rx) > pdMS_TO_TICKS(2000)) {
+            pos = 0;
         }
     }
 }

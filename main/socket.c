@@ -2,6 +2,8 @@
 #include "storage.h"
 #include "web.h"
 #include <string.h>
+#include <stdlib.h>
+#include <sys/time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_wifi.h"
@@ -9,11 +11,23 @@
 #include "esp_netif.h"
 #include "lwip/sockets.h"
 
-#define TCP_RX_SIZE 4096
+#define TCP_RX_SIZE 6144
 
 static void tcp_write_cb(void *ctx, const char *data, size_t len) {
     int sock = *(int *)ctx;
-    send(sock, data, len, 0);
+    size_t sent = 0;
+    while (sent < len) {
+        int w = send(sock, data + sent, len - sent, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
+}
+
+static size_t get_content_length(const char *hdr) {
+    const char *p = strstr(hdr, "Content-Length:");
+    if (!p) p = strstr(hdr, "content-length:");
+    if (!p) return 0;
+    return (size_t)atoi(p + 15);
 }
 
 static void wifi_init_ap(void) {
@@ -62,9 +76,25 @@ static void socket_task(void *arg) {
         int client = accept(srv, NULL, NULL);
         if (client < 0) continue;
 
-        int len = recv(client, rx_buf, sizeof(rx_buf) - 1, 0);
-        if (len > 0) {
-            *(rx_buf + len) = '\0';
+        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
+        setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        size_t pos = 0;
+        while (pos < sizeof(rx_buf) - 1) {
+            int r = recv(client, rx_buf + pos, sizeof(rx_buf) - 1 - pos, 0);
+            if (r <= 0) break;
+            pos += (size_t)r;
+            *(rx_buf + pos) = '\0';
+
+            char *hdr_end = strstr(rx_buf, "\r\n\r\n");
+            if (hdr_end) {
+                size_t hdr_len = (size_t)(hdr_end - rx_buf) + 4;
+                size_t body_len = get_content_length(rx_buf);
+                if (pos >= hdr_len + body_len) break;
+            }
+        }
+
+        if (pos > 0) {
             web_handle_http(rx_buf, tcp_write_cb, &client);
         }
         close(client);
